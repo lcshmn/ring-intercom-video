@@ -28,6 +28,19 @@ def intercom_video_devices(hass: HomeAssistant) -> list:
     return devices
 
 
+def current_device(hass: HomeAssistant, device):
+    """Return the Ring integration's current object for a device.
+
+    Reloading the Ring integration creates new device objects; the old ones
+    keep a closed connection. Falls back to the given object while the Ring
+    integration is not loaded.
+    """
+    for candidate in intercom_video_devices(hass):
+        if candidate.device_api_id == device.device_api_id:
+            return candidate
+    return device
+
+
 def find_ding_entity(hass: HomeAssistant, device) -> str | None:
     """Return the Ring integration's ding event entity for a device.
 

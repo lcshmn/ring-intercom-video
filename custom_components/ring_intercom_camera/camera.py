@@ -47,7 +47,7 @@ from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 from homeassistant.util.ssl import client_context
 
 from .const import CONF_DING_ENTITY, CONF_HISTORY, DATA_CONFIG, DOMAIN
-from .devices import find_ding_entity
+from .devices import current_device, find_ding_entity
 from .history import DingHistory, async_get_history
 from .session import get_session_tracker
 
@@ -142,6 +142,7 @@ class RingIntercomCamera(Camera):
     ) -> None:
         """Initialize the camera."""
         super().__init__()
+        self._ha = hass  # self.hass is only set once the entity is added
         self._device = device
         self._history = history
         if history is not None:
@@ -160,6 +161,14 @@ class RingIntercomCamera(Camera):
         # Per live-view session, the channel back to its browser — needed to
         # tell it why its stream ended when we close it ourselves.
         self._send_messages: dict[str, WebRTCSendMessage] = {}
+        # The device object each live view was opened on: it holds the stream,
+        # also after the Ring integration was reloaded.
+        self._session_devices: dict[str, Any] = {}
+
+    def _live_device(self):
+        """Return the Ring device, also after the Ring integration reloaded."""
+        self._device = current_device(self._ha, self._device)
+        return self._device
 
     @property
     def is_recording(self) -> bool:
@@ -429,7 +438,7 @@ class RingIntercomCamera(Camera):
         pc.addTransceiver("audio", direction="recvonly")
 
         async def _get_ticket() -> str:
-            resp = await self._device._ring.async_query(
+            resp = await self._live_device()._ring.async_query(
                 RTC_STREAMING_TICKET_ENDPOINT,
                 method="POST",
                 base_uri=APP_API_URI,
@@ -628,8 +637,9 @@ class RingIntercomCamera(Camera):
         # single capture path from here on, not only once setup completes.
         self._sessions.add(session_id)
         self._send_messages[session_id] = send_message
+        device = self._session_devices[session_id] = self._live_device()
         try:
-            await self._device.generate_async_webrtc_stream(
+            await device.generate_async_webrtc_stream(
                 offer_sdp, session_id, _message_wrapper, keep_alive_timeout=None
             )
         except Exception:
@@ -638,6 +648,7 @@ class RingIntercomCamera(Camera):
             # stay on the cache forever.
             self._sessions.discard(session_id)
             self._send_messages.pop(session_id, None)
+            self._session_devices.pop(session_id, None)
             raise
         _LOGGER.debug(
             "WebRTC %s: generate_async_webrtc_stream returned after %dms",
@@ -651,7 +662,8 @@ class RingIntercomCamera(Camera):
         if candidate.sdp_m_line_index is None:
             _LOGGER.warning("ICE candidate without sdp_m_line_index, ignoring")
             return
-        await self._device.on_webrtc_candidate(
+        device = self._session_devices.get(session_id, self._device)
+        await device.on_webrtc_candidate(
             session_id, candidate.candidate, candidate.sdp_m_line_index
         )
 
@@ -660,7 +672,8 @@ class RingIntercomCamera(Camera):
         """Close a WebRTC session."""
         self._sessions.discard(session_id)
         self._send_messages.pop(session_id, None)
-        self._device.sync_close_webrtc_stream(session_id)
+        device = self._session_devices.pop(session_id, self._device)
+        device.sync_close_webrtc_stream(session_id)
 
     async def async_close_live_sessions(self) -> None:
         """Close every open live view so a snapshot can capture.
@@ -687,8 +700,9 @@ class RingIntercomCamera(Camera):
                     )
                 )
             self._sessions.discard(session_id)
+            device = self._session_devices.pop(session_id, self._device)
             try:
-                await self._device.close_webrtc_stream(session_id)
+                await device.close_webrtc_stream(session_id)
             except Exception:
                 _LOGGER.debug(
                     "Error closing live view %s", session_id, exc_info=True
