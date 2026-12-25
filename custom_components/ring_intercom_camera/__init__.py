@@ -20,6 +20,7 @@ Architecture:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 
@@ -84,7 +85,16 @@ def _patch_ring_other() -> None:
         streams = _get_streams(self)
 
         async def _close_callback():
-            await self.close_webrtc_stream(session_id)
+            # Called by RingWebRtcStream._close(), usually from its own reader
+            # task, when Ring ends the session. The stream is already closing
+            # itself, so only forget it: closing it again from here makes older
+            # ring-doorbell versions await the reader task from within itself
+            # ("Task cannot await on itself") and the browser never learns that
+            # the session ended (upstream #6). Those versions do the same right
+            # after this callback, hence the detached reader task.
+            streams.pop(session_id, None)
+            if stream.read_task is asyncio.current_task():
+                stream.read_task = None
 
         stream = RingWebRtcStream(
             self._ring,
